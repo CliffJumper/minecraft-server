@@ -1,0 +1,298 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - ca-certificates
+  - curl
+  - gnupg
+  - jq
+  - openssl
+  - parted
+  - e2fsprogs
+  - azure-vm-utils
+  - ufw
+  - unattended-upgrades
+
+write_files:
+  - path: /usr/local/bin/mc-setup-disk.sh
+    permissions: '0755'
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      NVME_LUN_DEV="/dev/disk/azure/data/by-lun/0"
+      SCSI_LUN_DEV="/dev/disk/azure/scsi1/lun0"
+      LUN_DEV=""
+      MOUNT_DIR="/var/lib/minecraft"
+      FS_LABEL="mcdata"
+
+      echo "[mc-setup-disk] Waiting for Azure persistent data disk (NVMe ${NVME_LUN_DEV} or SCSI ${SCSI_LUN_DEV})..."
+      for i in $(seq 1 60); do
+        if [ -e "${NVME_LUN_DEV}" ]; then
+          LUN_DEV="${NVME_LUN_DEV}"
+          break
+        elif [ -e "${SCSI_LUN_DEV}" ]; then
+          LUN_DEV="${SCSI_LUN_DEV}"
+          break
+        fi
+        if [ "${i}" -eq 10 ]; then
+          udevadm trigger --subsystem-match=block || true
+          udevadm settle --timeout=10 || true
+        fi
+        sleep 1
+      done
+
+      if [ -z "${LUN_DEV}" ] || [ ! -e "${LUN_DEV}" ]; then
+        echo "[mc-setup-disk] ERROR: Neither ${NVME_LUN_DEV} nor ${SCSI_LUN_DEV} appeared within 60s." >&2
+        exit 1
+      fi
+
+      REAL_DEV="$(readlink -f "${LUN_DEV}")"
+      echo "[mc-setup-disk] Resolved ${LUN_DEV} -> ${REAL_DEV}"
+
+      if ! blkid -L "${FS_LABEL}" >/dev/null 2>&1; then
+        # Safety check: never format if any filesystem or partition filesystem already exists
+        EXISTING_FS="$(lsblk -no FSTYPE "${REAL_DEV}" | tr -d '[:space:]' || true)"
+        if [ -n "${EXISTING_FS}" ]; then
+          echo "[mc-setup-disk] Existing filesystem (${EXISTING_FS}) detected without label ${FS_LABEL}; labeling first partition..."
+          PART_DEV="$(lsblk -lnpo NAME,TYPE "${REAL_DEV}" | awk '$2=="part"{print $1; exit}')"
+          TARGET_DEV="${PART_DEV:-${REAL_DEV}}"
+          e2label "${TARGET_DEV}" "${FS_LABEL}"
+        else
+          echo "[mc-setup-disk] Formatting uninitialized data disk ${REAL_DEV} with GPT + ext4 (${FS_LABEL})..."
+          parted -s "${REAL_DEV}" mklabel gpt mkpart primary ext4 0% 100%
+          partprobe "${REAL_DEV}" || true
+          udevadm settle --timeout=30
+
+          if [ -e "${LUN_DEV}-part1" ]; then
+            PART_DEV="$(readlink -f "${LUN_DEV}-part1")"
+          elif [[ "${REAL_DEV}" =~ [0-9]$ ]] && [ -e "${REAL_DEV}p1" ]; then
+            PART_DEV="${REAL_DEV}p1"
+          elif [ -e "${REAL_DEV}1" ]; then
+            PART_DEV="${REAL_DEV}1"
+          else
+            PART_DEV="$(lsblk -lnpo NAME,TYPE "${REAL_DEV}" | awk '$2=="part"{print $1; exit}')"
+          fi
+
+          mkfs.ext4 -L "${FS_LABEL}" -m 1 "${PART_DEV}"
+          udevadm settle --timeout=30
+        fi
+      fi
+
+      mkdir -p "${MOUNT_DIR}"
+      if ! grep -qs "LABEL=${FS_LABEL}" /etc/fstab; then
+        echo "LABEL=${FS_LABEL} ${MOUNT_DIR} ext4 defaults,nofail,noatime,discard 0 2" >> /etc/fstab
+      fi
+
+      systemctl daemon-reload
+      mount -a
+
+      if ! mountpoint -q "${MOUNT_DIR}"; then
+        echo "[mc-setup-disk] ERROR: ${MOUNT_DIR} is not mounted; refusing to proceed." >&2
+        exit 1
+      fi
+
+      mkdir -p "${MOUNT_DIR}/data" "${MOUNT_DIR}/backups" "${MOUNT_DIR}/config"
+      chown -R 1000:1000 "${MOUNT_DIR}/data" "${MOUNT_DIR}/backups"
+      chmod 0755 "${MOUNT_DIR}/data" "${MOUNT_DIR}/backups"
+      chown root:root "${MOUNT_DIR}/config"
+      chmod 0700 "${MOUNT_DIR}/config"
+
+      if [ ! -f "${MOUNT_DIR}/config/rcon.env" ]; then
+        RCON_PASS="$(openssl rand -hex 24)"
+        printf 'RCON_PASSWORD=%s\n' "${RCON_PASS}" > "${MOUNT_DIR}/config/rcon.env"
+        chmod 0600 "${MOUNT_DIR}/config/rcon.env"
+      fi
+
+      echo "[mc-setup-disk] Persistent Minecraft storage ready at ${MOUNT_DIR}."
+
+  - path: /usr/local/bin/mc-prepare-env.sh
+    permissions: '0755'
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+
+      if ! mountpoint -q /var/lib/minecraft; then
+        echo "[mc-prepare-env] ERROR: /var/lib/minecraft is not mounted!" >&2
+        exit 1
+      fi
+
+      MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo)"
+      TOTAL_MB=$(( MEM_KB / 1024 ))
+
+      # Reserve 25% of host RAM (minimum 1536 MiB) for Ubuntu, Docker, and rclone backup sidecar
+      RESERVE_MB=$(( TOTAL_MB / 4 ))
+      if [ "${RESERVE_MB}" -lt 1536 ]; then
+        RESERVE_MB=1536
+      fi
+
+      HEAP_MB=$(( TOTAL_MB - RESERVE_MB ))
+      if [ "${HEAP_MB}" -lt 1536 ]; then
+        HEAP_MB=1536
+      fi
+
+      mkdir -p /var/lib/minecraft/backups /var/lib/minecraft/config
+      chown 1000:1000 /var/lib/minecraft/backups
+      chmod 0755 /var/lib/minecraft/backups
+      chmod 0700 /var/lib/minecraft/config
+      printf 'MEMORY=%sM\n' "${HEAP_MB}" > /var/lib/minecraft/config/runtime.env
+      chmod 0600 /var/lib/minecraft/config/runtime.env
+
+      logger -t minecraft "Detected ${TOTAL_MB} MiB host RAM -> Configured JVM MEMORY=${HEAP_MB}M"
+      echo "[mc-prepare-env] Host RAM=${TOTAL_MB} MiB -> JVM MEMORY=${HEAP_MB}M"
+
+  - path: /usr/local/bin/mc-graceful-stop.sh
+    permissions: '0755'
+    owner: root:root
+    content: |
+      #!/usr/bin/env bash
+      set -uo pipefail
+
+      echo "[mc-graceful-stop] Initiating graceful Minecraft save and shutdown..."
+      if docker ps --format '{{.Names}}' | grep -qx 'minecraft-server'; then
+        docker exec minecraft-server rcon-cli "say [Server] Saving world and shutting down..." || true
+        docker exec minecraft-server rcon-cli save-all flush || true
+      fi
+
+      if docker ps --format '{{.Names}}' | grep -qx 'minecraft-backup'; then
+        echo "[mc-graceful-stop] Uploading pre-shutdown world backup to Azure Blob Storage..."
+        timeout 90 docker exec minecraft-backup backup now || true
+      fi
+
+      docker compose --project-directory /opt/minecraft down --timeout 75 || true
+      sync
+      echo "[mc-graceful-stop] Minecraft world cleanly saved and containers stopped."
+
+  - path: /opt/minecraft/docker-compose.yml
+    permissions: '0644'
+    owner: root:root
+    content: |
+      services:
+        mc:
+          image: __MC_IMAGE__
+          container_name: minecraft-server
+          restart: on-failure:5
+          ports:
+            - "25565:25565/tcp"
+          env_file:
+            - /var/lib/minecraft/config/rcon.env
+            - /var/lib/minecraft/config/runtime.env
+          environment:
+            EULA: "TRUE"
+            UID: "1000"
+            GID: "1000"
+            TYPE: "__MC_SERVER_TYPE__"
+            VERSION: "__MC_VERSION__"
+            USE_AIKAR_FLAGS: "true"
+            ONLINE_MODE: "TRUE"
+            ENABLE_WHITELIST: "TRUE"
+            ENFORCE_WHITELIST: "TRUE"
+            OVERRIDE_WHITELIST: "FALSE"
+            WHITELIST: "__WHITELIST_USERS__"
+            OVERRIDE_OPS: "FALSE"
+            OPS: "__OPS_USERS__"
+            DIFFICULTY: "__DIFFICULTY__"
+            MAX_PLAYERS: "__MAX_PLAYERS__"
+            VIEW_DISTANCE: "__VIEW_DISTANCE__"
+            SIMULATION_DISTANCE: "10"
+            MOTD: "__MOTD__"
+            # Omit player names from server-list pings so scanners can't harvest who plays here (count still shows)
+            HIDE_ONLINE_PLAYERS: "true"
+            SNOOPER_ENABLED: "FALSE"
+            ENABLE_RCON: "TRUE"
+            STOP_DURATION: "60"
+          volumes:
+            - /var/lib/minecraft/data:/data
+          networks:
+            - mc-internal
+          healthcheck:
+            test: ["CMD", "mc-health"]
+            start_period: 120s
+            interval: 30s
+            timeout: 10s
+            retries: 5
+
+        backup:
+          image: __BACKUP_IMAGE__
+          container_name: minecraft-backup
+          restart: on-failure:5
+          depends_on:
+            mc:
+              condition: service_healthy
+          env_file:
+            - /var/lib/minecraft/config/rcon.env
+          environment:
+            UID: "1000"
+            GID: "1000"
+            RCON_HOST: "mc"
+            RCON_PORT: "25575"
+            SRC_DIR: "/data"
+            INITIAL_DELAY: "5m"
+            BACKUP_ON_STARTUP: "false"
+            PAUSE_IF_NO_PLAYERS: "true"
+            BACKUP_INTERVAL: "__BACKUP_INTERVAL__"
+            # Keep 2 days of staged archives locally; Azure Blob Lifecycle retains __BACKUP_RETENTION_DAYS__ days off-VM
+            PRUNE_BACKUPS_DAYS: "2"
+            BACKUP_METHOD: "rclone"
+            RCLONE_REMOTE: "azure"
+            RCLONE_DEST_DIR: "__BACKUP_CONTAINER_NAME__"
+            RCLONE_COMPRESS_METHOD: "zstd"
+            RCLONE_CONFIG_AZURE_TYPE: "azureblob"
+            RCLONE_CONFIG_AZURE_ACCOUNT: "__STORAGE_ACCOUNT_NAME__"
+            RCLONE_CONFIG_AZURE_USE_MSI: "true"
+            RCLONE_CONFIG_AZURE_MSI_CLIENT_ID: "__UAMI_CLIENT_ID__"
+            RCLONE_CONFIG_AZURE_NO_CHECK_CONTAINER: "true"
+          volumes:
+            - /var/lib/minecraft/data:/data:ro
+            - /var/lib/minecraft/backups:/backups
+          networks:
+            - mc-internal
+
+      networks:
+        mc-internal:
+          driver: bridge
+
+  - path: /etc/systemd/system/minecraft.service
+    permissions: '0644'
+    owner: root:root
+    content: |
+      [Unit]
+      Description=Minecraft Java Server & Keyless Azure Blob Backup Stack
+      After=network-online.target docker.service
+      Wants=network-online.target
+      Requires=docker.service
+      RequiresMountsFor=/var/lib/minecraft
+
+      [Service]
+      Type=oneshot
+      RemainAfterExit=yes
+      WorkingDirectory=/opt/minecraft
+      ExecStartPre=/usr/local/bin/mc-prepare-env.sh
+      ExecStart=/usr/bin/docker compose --project-directory /opt/minecraft up -d --remove-orphans
+      ExecStop=/usr/local/bin/mc-graceful-stop.sh
+      TimeoutStartSec=300
+      TimeoutStopSec=180
+
+      [Install]
+      WantedBy=multi-user.target
+
+runcmd:
+  - install -m 0755 -d /etc/apt/keyrings
+  - curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+  - chmod a+r /etc/apt/keyrings/docker.asc
+  - echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "${VERSION_CODENAME}") stable" > /etc/apt/sources.list.d/docker.list
+  - apt-get update
+  - apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+  - usermod -aG docker __ADMIN_USERNAME__ || true
+  - dpkg-reconfigure -f noninteractive unattended-upgrades
+  - ufw default deny incoming
+  - ufw default allow outgoing
+  - ufw allow 22/tcp comment 'SSH via Azure Bastion'
+  - ufw allow 25565/tcp comment 'Minecraft Java Edition'
+  - ufw --force enable
+  - /usr/local/bin/mc-setup-disk.sh
+  - systemctl daemon-reload
+  - systemctl enable --now docker.service
+  - systemctl enable --now minecraft.service
